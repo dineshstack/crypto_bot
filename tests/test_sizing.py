@@ -19,8 +19,10 @@ class SizedAmount(unittest.TestCase):
         self.assertFalse(gate)
 
     def test_drawdown_scale_halves_the_executed_amount(self):
-        amount, _ = _sized_amount("buy", {}, 10.0, size_scale=0.5)
-        self.assertEqual(amount, 5.0)
+        # 20 → 10 stays above MIN_TRADE_USD (6.0), so this tests the halving
+        # itself; the floor has its own test below.
+        amount, _ = _sized_amount("buy", {}, 20.0, size_scale=0.5)
+        self.assertEqual(amount, 10.0)
 
     def test_scale_never_drops_below_the_floor(self):
         amount, _ = _sized_amount("buy", {}, 3.0, size_scale=0.5)

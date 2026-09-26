@@ -220,7 +220,7 @@ def execute_grid(exchange, plan: GridPlan) -> dict:
             order_ids.append(level.order_id)
             placed += 1
             logger.info(
-                "Grid %s: %s %.6f @ $%,.0f ($%.2f)",
+                "Grid %s: %s %.6f @ $%.0f ($%.2f)",
                 plan.strategy.upper(), side.upper(), qty, level.price, level.amount_usd,
             )
         except Exception as exc:

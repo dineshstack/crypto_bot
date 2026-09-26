@@ -71,7 +71,7 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
         )
         result["stop_protected"] = True
         logger.info(
-            "Stop-loss placed: %s %.6f %s trigger=$%,.0f limit=$%,.0f",
+            "Stop-loss placed: %s %.6f %s trigger=$%.0f limit=$%.0f",
             exit_side.upper(), qty, base, stop_loss, sl_limit,
         )
     except Exception as exc:
@@ -139,6 +139,16 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
         result["error"] = f"TP qty {qty:.8f} below minimum {min_qty}"
         return result
 
+    # NOTIONAL filter: Binance rejects any order below its minimum value. A
+    # dust position can clear LOT_SIZE and still be unsellable — 36 ETH
+    # take-profits were rejected this way in Aug 2026. Refuse before submit.
+    notional = qty * price
+    min_notional = _min_notional(exchange, symbol)
+    if notional < min_notional:
+        result["error"] = (f"TP notional ${notional:.2f} below exchange "
+                           f"minimum ${min_notional:.2f}")  # caller logs it
+        return result
+
     # Cancel the resting stop-loss so it isn't left orphaned after we go flat.
     try:
         for o in exchange.fetch_open_orders(symbol):
@@ -158,7 +168,7 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
                        "btc_amount": filled_qty, "order": order})
         gain = (price / avg_entry - 1) * 100 if avg_entry > 0 else 0.0
         logger.info(
-            "TAKE-PROFIT: sold %.6f %s @ $%,.0f (avg entry $%,.0f, +%.2f%%) for $%.2f",
+            "TAKE-PROFIT: sold %.6f %s @ $%.0f (avg entry $%.0f, +%.2f%%) for $%.2f",
             filled_qty, base, price, avg_entry, gain, filled_usd,
         )
     except Exception as e:
@@ -288,7 +298,7 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
                 "btc_amount": filled_qty, "order": order,
             })
             logger.info(
-                "BUY %.6f %s for $%.2f @ $%,.0f | SL=$%,.0f TP=$%,.0f R:R=%.1f",
+                "BUY %.6f %s for $%.2f @ $%.0f | SL=$%.0f TP=$%.0f R:R=%.1f",
                 filled_qty, base, filled_usd, price,
                 risk.stop_loss_price, risk.take_profit_price, risk.risk_reward_ratio,
             )
@@ -364,7 +374,7 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
                 "btc_amount": filled_qty, "order": order,
             })
             logger.info(
-                "SELL %.6f %s for $%.2f @ $%,.0f | SL=$%,.0f",
+                "SELL %.6f %s for $%.2f @ $%.0f | SL=$%.0f",
                 filled_qty, base, filled_usd, price, risk.stop_loss_price,
             )
 

@@ -73,6 +73,10 @@ logging.basicConfig(
     handlers=[logging.FileHandler("bot.log"), logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger(__name__)
+# httpx logs every Telegram getUpdates poll at INFO with the bot token in
+# the URL — that put >1.6M plaintext copies of the token into bot.log.
+# (Also hides the Anthropic SDK's per-call request lines; same client.)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ── Global state ───────────────────────────────────────────────────────────
 bot_active    = False
@@ -193,6 +197,9 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
     removed (spot balance conflict with the stop), so without this the bot only
     ever bought and held — gains were never realised. This restores the exit
     that drives ~80% of the backtested edge. Returns True if it sold.
+
+    Every submitted order, filled or rejected, feeds the execution-health
+    monitor (take-profit rejections were invisible to it before 2026-09-26).
     """
     symbol = snap.get("symbol", config.SYMBOL)
     base = symbol.split("/")[0]
@@ -219,6 +226,7 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         return False
 
     result = executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price)
+    await _check_execution_health(result, symbol)
     if not result["success"]:
         logger.warning("Take-profit sell did not execute: %s", result.get("error"))
         return False
@@ -244,11 +252,29 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
 
 # ── Circuit-breaker helpers ────────────────────────────────────────────────
 
+LOSS_STREAK_WATERMARK = "loss_streak_cleared_at"  # bot_state: newest trade id at last /start
+
+
 def _count_consecutive_losses() -> int:
-    """Count trailing consecutive 'wrong' outcomes from the most recent trades."""
-    trades = db.get_recent_trades(10)
+    """
+    Count trailing consecutive 'wrong' outcomes from the most recent trades.
+
+    Only trades newer than the /start watermark count. The window is read
+    from the trades table and a halt stops anything from writing to it, so
+    without the watermark a halted bot re-halted seconds after every /start
+    (prod, 2026-09-05 → 09-26). /start is the human override: it clears the
+    streak the same way it re-baselines the other gates.
+    """
+    try:
+        cleared_at = int(db.get_state(LOSS_STREAK_WATERMARK) or 0)
+    except Exception as exc:
+        logger.warning("Could not read loss-streak watermark, counting all: %s", exc)
+        cleared_at = 0
+    trades = db.get_recent_trades(10)  # newest first
     count = 0
     for t in trades:
+        if cleared_at and t.get("id") is not None and int(t["id"]) <= cleared_at:
+            continue  # reviewed at the last /start (rows are ordered by time, not id)
         outcome = t.get("outcome")
         if outcome == "wrong":
             count += 1
@@ -663,7 +689,7 @@ async def run_cycle():
 
         total = db.save_snapshot(port["usdt"], port["btc"], snap["price"])
         logger.info(
-            "BTC $%,.0f | RSI %.0f | F&G %s | TF=%s(%d/3) | Portfolio $%.2f",
+            "BTC $%.0f | RSI %.0f | F&G %s | TF=%s(%d/3) | Portfolio $%.2f",
             snap["price"], snap["rsi"], snap["fear_greed"],
             snap.get("tf_direction", "?"), snap.get("tf_agreement", 0), total,
         )
@@ -1319,6 +1345,18 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         logger.warning("Could not clear halt state: %s", exc)
     _cycle_failures = 0
+
+    # The consecutive-loss gate reads the trades table, which a halt freezes —
+    # mark the newest trade as reviewed so the streak restarts from here. Any
+    # /start does this, not only one after a loss halt: the human override
+    # re-baselines every gate.
+    try:
+        newest = db.get_recent_trades(1)
+        watermark = int(newest[0]["id"]) if newest else 0
+        db.set_state(LOSS_STREAK_WATERMARK, watermark)
+        logger.info("Loss streak cleared by /start (watermark trade id %d)", watermark)
+    except Exception as exc:
+        logger.warning("Could not set loss-streak watermark: %s", exc)
 
     text = await _start_trading()
     await update.message.reply_text(text)
