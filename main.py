@@ -431,78 +431,50 @@ async def _check_circuit_breakers(total: float) -> bool:
 
 # ── WebSocket anomaly handler ──────────────────────────────────────────────
 
+_emergency_trigger: "ws_stream.AnomalyEvent | None" = None  # the critical event that woke the loop
+
+
 async def _on_anomaly(event: ws_stream.AnomalyEvent):
-    """Called by WebSocket anomaly detector — alert via Telegram + wake the loop."""
-    emoji = {
-        "flash_crash": "🔻",
-        "breakout": "🚀",
-        "volume_spike": "📊",
-        "liquidation_cascade": "💀",
-    }.get(event.event_type, "⚠️")
+    """
+    Called by the WebSocket anomaly detector.
 
-    sym_label = event.symbol.replace("usdt", "").upper()
-    abs_change = abs(event.change_pct)
+    Warning-level events (volume spikes, breakouts) are logged by ws_stream
+    and fed into the next analysis via get_ws_context — never announced: they
+    fire thousands of times and the bot takes no action on them. A critical
+    event (flash crash, liquidation cascade) wakes the loop for an emergency
+    analysis, which announces itself once with the trigger and then reports
+    its decision. If the bot is halted and cannot act, send one compact line.
+    """
+    global _emergency_trigger
+    if event.severity != "critical":
+        return
 
-    # Build context-aware explanation for each alert type
-    if event.event_type == "volume_spike":
-        if abs_change < 0.5:
-            context = (
-                "What this means: Unusually high trading volume detected but price isn't moving much. "
-                "This is often normal — large institutional orders, OTC trades clearing, or market-maker activity. "
-                "No action needed. The bot will factor this into its next analysis."
-            )
-            severity_label = "LOW PRIORITY"
-        else:
-            context = (
-                "What this means: High volume WITH price movement — smart money may be positioning. "
-                "The bot is monitoring this closely. If the move continues, the next analysis cycle will respond."
-            )
-            severity_label = "MONITOR"
-
-    elif event.event_type == "flash_crash":
-        context = (
-            "What this means: Price dropped sharply in a short time. This could be a liquidation cascade, "
-            "a whale dump, or panic selling. The bot is automatically running an emergency analysis right now "
-            "to decide whether to act. Watch for the follow-up analysis message. "
-            "DO NOT panic sell manually — let the bot analyze first."
-        )
-        severity_label = "CRITICAL — Bot analyzing now"
-
-    elif event.event_type == "breakout":
-        context = (
-            "What this means: Price surged upward quickly. This could be a genuine breakout or a fake-out "
-            "that reverses. The bot will analyze whether this momentum is sustainable in the next cycle. "
-            "DO NOT FOMO buy manually — let the bot decide if the breakout is real."
-        )
-        severity_label = "WATCH — Don't chase"
-
-    elif event.event_type == "liquidation_cascade":
-        context = (
-            "What this means: Large number of leveraged traders are being forced to sell/buy by exchanges. "
-            "This creates a cascade effect — price typically keeps moving in the same direction. "
-            "The bot is running an emergency analysis right now. This is the most significant alert type. "
-            "Pay close attention to the follow-up analysis."
-        )
-        severity_label = "CRITICAL — Emergency analysis triggered"
-
-    else:
-        context = "Unusual market activity detected. The bot is monitoring the situation."
-        severity_label = "INFO"
-
-    message = (
-        f"{emoji} {sym_label} — {event.event_type.replace('_', ' ').upper()}\n"
-        f"Price: ${event.price:,.0f} | Change: {event.change_pct:+.1f}%\n"
-        f"{event.detail}\n\n"
-        f"[{severity_label}]\n"
-        f"{context}"
-    )
-
-    await notify(message)
-
-    # Critical events interrupt the 4h sleep → trigger immediate analysis
-    if event.severity == "critical" and _emergency_event and bot_active:
+    if _emergency_event and bot_active:
         logger.info("Emergency wake: %s — triggering immediate analysis", event.event_type)
+        _emergency_trigger = event
         _emergency_event.set()
+        return
+
+    await notify(f"{_anomaly_headline(event)}\nBot is halted — no action taken\\.")
+
+
+def _anomaly_headline(event: ws_stream.AnomalyEvent) -> str:
+    """One MarkdownV2 line: what happened, where, how big."""
+    emoji = {"flash_crash": "🔻", "liquidation_cascade": "💀",
+             "breakout": "🚀", "volume_spike": "📊"}.get(event.event_type, "⚠️")
+    sym = event.symbol.replace("usdt", "").upper()
+    kind = event.event_type.replace("_", " ")
+    return (f"{emoji} *{_esc(sym)} {_esc(kind)}* — "
+            f"${_esc(f'{event.price:,.0f}')} \\({_esc(f'{event.change_pct:+.1f}')}% in 5 min\\)\n"
+            f"{_esc(event.detail)}")
+
+
+def _emergency_wake_text(event: ws_stream.AnomalyEvent | None) -> str:
+    """The one message for the action taken on a critical anomaly; the cycle's decision follows."""
+    if event is None:
+        return "⚡ *Emergency analysis triggered by anomaly detector*"
+    return (f"⚡ *Emergency analysis*\n{_anomaly_headline(event)}\n"
+            f"Running the cycle now; decision follows\\.")
 
 
 # ── Live-trade confirmation flow ────────────────────────────────────────────
@@ -1060,7 +1032,7 @@ async def _send_daily_briefing():
 
 async def _loop():
     """Periodic loop: run cycle → sleep → check weekly review → repeat."""
-    global bot_active, _emergency_event, _cycle_failures
+    global bot_active, _emergency_event, _emergency_trigger, _cycle_failures
     _emergency_event = asyncio.Event()
 
     _last_briefing_date = ""
@@ -1145,7 +1117,8 @@ async def _loop():
                 return
             if _emergency_event.is_set():
                 logger.info("Emergency event — sleep interrupted for immediate analysis")
-                await notify("⚡ *Emergency analysis triggered by anomaly detector*")
+                await notify(_emergency_wake_text(_emergency_trigger))
+                _emergency_trigger = None
                 break
             await asyncio.sleep(1)
 
